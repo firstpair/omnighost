@@ -685,6 +685,13 @@ function timestampsEqual(left, right) {
     return false;
   return Date.parse(left) === Date.parse(right);
 }
+var GhostPostNotFoundError = class extends Error {
+  constructor(postId) {
+    super(`Failed to fetch post: 404 (no post ${postId} on this blog)`);
+    this.postId = postId;
+    this.name = "GhostPostNotFoundError";
+  }
+};
 var GhostAPIClient = class {
   postMatchesUpdate(current, requested) {
     var _a, _b, _c, _d;
@@ -1093,6 +1100,9 @@ Content-Type: ${upload.mimeType}\r
     try {
       const endpoint = `/posts/${postId}/?formats=html,lexical&include=tags`;
       const response = await this.makeRequest(endpoint);
+      if (response.status === 404) {
+        throw new GhostPostNotFoundError(postId);
+      }
       if (response.status !== 200) {
         throw new Error(`Failed to fetch post: ${response.status} ${response.text}`);
       }
@@ -2783,12 +2793,27 @@ ${bodyMarkdown}`;
       let outcomeMessage = `Synced: ${title}`;
       if (targetId) {
         console.debug(`[Ghost Sync] Updating post ${targetId}`);
-        const updateResult = await this.ghostClient.updatePost(targetId, postData, {
+        const updateOptions = {
           visibility: provenanceImprint.visibility,
           presentation: provenanceImprint.presentation,
           verifyRemoteContent: this.settings.verifyGhostContentOnSync,
           allowedExistingGitCommit: (noteVersion == null ? void 0 : noteVersion.kind) === "git" ? noteVersion.previousNoteCommit : void 0
-        });
+        };
+        let updateResult;
+        try {
+          updateResult = await this.ghostClient.updatePost(targetId, postData, updateOptions);
+        } catch (error) {
+          if (!(error instanceof GhostPostNotFoundError) || targetId !== this.activeKnownId)
+            throw error;
+          const blogLabel = this.activeBlogName || ghostHostname(this.activeBaseUrl) || "this blog";
+          const bySlug = explicitSlug ? await this.ghostClient.getPostBySlug(slug) : null;
+          if (!bySlug) {
+            throw new Error(`${blogLabel} has no post with id ${targetId}${explicitSlug ? ` and none with slug "${slug}"` : ""}. Remove ${this.settings.yamlPrefix}id_${this.activeBlogKeySuffix()} from the note to publish it there as a new post.`);
+          }
+          console.debug(`[Ghost Sync] Id ${targetId} is not on ${blogLabel}; using its post with slug '${slug}' (${bySlug.id})`);
+          targetId = bySlug.id;
+          updateResult = await this.ghostClient.updatePost(targetId, postData, updateOptions);
+        }
         ghostPost = updateResult.post;
         const blogName = this.activeBlogName || ghostHostname(this.activeBaseUrl) || "Ghost";
         if (this.settings.showSyncNotifications) {
@@ -4723,6 +4748,47 @@ async function reloadPlugin(host, id, installedVersion) {
   await host.enablePlugin(id);
 }
 
+// src/sync/serial-queue.ts
+var SerialQueue = class {
+  constructor() {
+    this.tail = Promise.resolve();
+    this.waiting = 0;
+  }
+  /** Jobs queued or running. */
+  get pending() {
+    return this.waiting;
+  }
+  /** Queue a job. A failed job rejects its own promise and does not stop the queue. */
+  run(job) {
+    this.waiting++;
+    const result = this.tail.then(job);
+    this.tail = result.then(
+      () => {
+        this.waiting--;
+      },
+      () => {
+        this.waiting--;
+      }
+    );
+    return result;
+  }
+};
+
+// src/blog-aliases.ts
+function ownAliases(blog, blogs) {
+  var _a, _b;
+  const norm = (s) => s.trim().toLowerCase();
+  const taken = /* @__PURE__ */ new Set();
+  for (const other of blogs) {
+    if (other.id === blog.id)
+      continue;
+    taken.add(norm(other.name));
+    for (const alias of (_a = other.aliases) != null ? _a : [])
+      taken.add(norm(alias));
+  }
+  return ((_b = blog.aliases) != null ? _b : []).filter((alias) => !taken.has(norm(alias)));
+}
+
 // src/importers/textpack-update.ts
 var SOURCE_KEY_PREFIX = "source_";
 function frontmatterBlocks(raw) {
@@ -4820,6 +4886,8 @@ var GhostWriterManagerPlugin = class extends import_obsidian12.Plugin {
     this.ghostIndex = /* @__PURE__ */ new Map();
     /** Syncs and bulk deletes in flight. An update never reloads the plugin under them. */
     this.busyOperations = 0;
+    /** Every use of the shared sync engine goes through this queue, one at a time. */
+    this.engineQueue = new SerialQueue();
     /** Folders deleted since the last batch tick (collected to detect a cascade). */
     this.pendingDeletedFolders = [];
   }
@@ -5612,15 +5680,18 @@ ${bodyMarkdown}`;
       new import_obsidian12.Notice(`This note is already linked to a post on ${blog.name}; nothing to seed.`);
       return;
     }
-    this.syncEngine.setActiveBlog(this.getClientForBlog(blog), blog.url, blog.folder, false, void 0, blog.name);
-    try {
-      new import_obsidian12.Notice(`Looking up "${metadata.slug}" on ${blog.name}\u2026`);
-      await this.syncEngine.seedNoteFromGhostBySlug(file, metadata.slug);
-    } catch (error) {
-      new import_obsidian12.Notice(`Seed failed: ${error.message}`);
-    } finally {
-      this.restoreDefaultBlogContext();
-    }
+    const slug = metadata.slug;
+    await this.engineQueue.run(async () => {
+      this.syncEngine.setActiveBlog(this.getClientForBlog(blog), blog.url, blog.folder, false, void 0, blog.name);
+      try {
+        new import_obsidian12.Notice(`Looking up "${slug}" on ${blog.name}\u2026`);
+        await this.syncEngine.seedNoteFromGhostBySlug(file, slug);
+      } catch (error) {
+        new import_obsidian12.Notice(`Seed failed: ${error.message}`);
+      } finally {
+        this.restoreDefaultBlogContext();
+      }
+    });
   }
   /**
    * Clear the cached image-upload map (content hash -> Ghost URL) without
@@ -5671,7 +5742,7 @@ ${bodyMarkdown}`;
     const t = token.trim().toLowerCase();
     if (t === this.blogDomainKey(blog) || t === blog.name.trim().toLowerCase())
       return true;
-    return Array.isArray(blog.aliases) && blog.aliases.includes(t);
+    return ownAliases(blog, this.settings.blogs).some((a) => a.trim().toLowerCase() === t);
   }
   /** YAML array literal of stable domain keys for the g_blog property. */
   blogPropertyYaml(blogs) {
@@ -5685,8 +5756,7 @@ ${bodyMarkdown}`;
   }
   /** Suffixes to try when READING a blog's per-blog keys: domain, current name, aliases. */
   blogReadSuffixes(blog) {
-    var _a;
-    const set = /* @__PURE__ */ new Set([this.blogKeyFor(blog), this.blogKeySuffix(blog.name), ...((_a = blog.aliases) != null ? _a : []).map((a) => this.blogKeySuffix(a))]);
+    const set = /* @__PURE__ */ new Set([this.blogKeyFor(blog), this.blogKeySuffix(blog.name), ...ownAliases(blog, this.settings.blogs).map((a) => this.blogKeySuffix(a))]);
     return [...set];
   }
   /** Read a blog's stored post id from a note's frontmatter (domain/name/alias keys, or old g_ids map). */
@@ -6069,7 +6139,7 @@ ${bodyMarkdown}`;
   async syncFileToBlogs(file, blogs) {
     this.busyOperations++;
     try {
-      return await this.syncFileToBlogsNow(file, blogs);
+      return await this.engineQueue.run(() => this.syncFileToBlogsNow(file, blogs));
     } finally {
       this.busyOperations--;
     }
@@ -7344,7 +7414,6 @@ ${bodyMarkdown}`;
   // ─── Domain-key normalization + rename migration ─────────────────────────
   /** One-shot upgrade of existing notes to domain-keyed blog references. Idempotent. */
   async normalizeBlogReferences() {
-    var _a;
     const prefix = this.settings.yamlPrefix;
     const files = this.app.vault.getMarkdownFiles().filter((f) => this.fileInAnyBlogFolder(f));
     let changed = 0;
@@ -7385,7 +7454,7 @@ ${bodyMarkdown}`;
         }
         for (const blog of this.settings.blogs) {
           const domSuffix = this.blogKeyFor(blog);
-          const srcSuffixes = /* @__PURE__ */ new Set([this.blogKeySuffix(blog.name), ...((_a = blog.aliases) != null ? _a : []).map((a) => this.blogKeySuffix(a))]);
+          const srcSuffixes = /* @__PURE__ */ new Set([this.blogKeySuffix(blog.name), ...ownAliases(blog, this.settings.blogs).map((a) => this.blogKeySuffix(a))]);
           srcSuffixes.delete(domSuffix);
           for (const srcSuffix of srcSuffixes) {
             for (const base of ["id", "public_url"]) {

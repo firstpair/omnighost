@@ -29,6 +29,8 @@ import {
 } from './src/versioning/textpack-source';
 import { newestFirst, removableNotes, sharedWithOtherNotes, withGhostTimes } from './src/bulk-delete';
 import { pluginHost, reloadPlugin } from './src/self-reload';
+import { SerialQueue } from './src/sync/serial-queue';
+import { ownAliases } from './src/blog-aliases';
 import type { PostLink, PostTime } from './src/bulk-delete';
 import type { TextpackMatch } from './src/importers/textpack-update';
 import {
@@ -99,6 +101,8 @@ export default class GhostWriterManagerPlugin extends Plugin {
 	private ghostIndex = new Map<string, BulkDeleteItem[]>();
 	/** Syncs and bulk deletes in flight. An update never reloads the plugin under them. */
 	private busyOperations = 0;
+	/** Every use of the shared sync engine goes through this queue, one at a time. */
+	private engineQueue = new SerialQueue();
 	/** Folders deleted since the last batch tick (collected to detect a cascade). */
 	private pendingDeletedFolders: string[] = [];
 	private deleteBatchTimer?: number;
@@ -992,15 +996,18 @@ export default class GhostWriterManagerPlugin extends Plugin {
 			return;
 		}
 
-		this.syncEngine.setActiveBlog(this.getClientForBlog(blog), blog.url, blog.folder, false, undefined, blog.name);
-		try {
-			new Notice(`Looking up "${metadata.slug}" on ${blog.name}…`);
-			await this.syncEngine.seedNoteFromGhostBySlug(file, metadata.slug);
-		} catch (error) {
-			new Notice(`Seed failed: ${(error as Error).message}`);
-		} finally {
-			this.restoreDefaultBlogContext();
-		}
+		const slug = metadata.slug;
+		await this.engineQueue.run(async () => {
+			this.syncEngine.setActiveBlog(this.getClientForBlog(blog), blog.url, blog.folder, false, undefined, blog.name);
+			try {
+				new Notice(`Looking up "${slug}" on ${blog.name}…`);
+				await this.syncEngine.seedNoteFromGhostBySlug(file, slug);
+			} catch (error) {
+				new Notice(`Seed failed: ${(error as Error).message}`);
+			} finally {
+				this.restoreDefaultBlogContext();
+			}
+		});
 	}
 
 	/**
@@ -1060,7 +1067,7 @@ export default class GhostWriterManagerPlugin extends Plugin {
 	blogMatchesToken(blog: GhostBlog, token: string): boolean {
 		const t = token.trim().toLowerCase();
 		if (t === this.blogDomainKey(blog) || t === blog.name.trim().toLowerCase()) return true;
-		return Array.isArray(blog.aliases) && blog.aliases.includes(t);
+		return ownAliases(blog, this.settings.blogs).some(a => a.trim().toLowerCase() === t);
 	}
 
 	/** YAML array literal of stable domain keys for the g_blog property. */
@@ -1077,7 +1084,7 @@ export default class GhostWriterManagerPlugin extends Plugin {
 
 	/** Suffixes to try when READING a blog's per-blog keys: domain, current name, aliases. */
 	blogReadSuffixes(blog: GhostBlog): string[] {
-		const set = new Set<string>([this.blogKeyFor(blog), this.blogKeySuffix(blog.name), ...(blog.aliases ?? []).map(a => this.blogKeySuffix(a))]);
+		const set = new Set<string>([this.blogKeyFor(blog), this.blogKeySuffix(blog.name), ...ownAliases(blog, this.settings.blogs).map(a => this.blogKeySuffix(a))]);
 		return [...set];
 	}
 
@@ -1441,7 +1448,10 @@ export default class GhostWriterManagerPlugin extends Plugin {
 	async syncFileToBlogs(file: TFile, blogs: GhostBlog[]): Promise<boolean> {
 		this.busyOperations++;
 		try {
-			return await this.syncFileToBlogsNow(file, blogs);
+			// One sync at a time. The periodic timers of several blogs fire together,
+			// and a manual sync can start under them; overlapping syncs repointed the
+			// engine mid-request and recorded one blog's post under another blog.
+			return await this.engineQueue.run(() => this.syncFileToBlogsNow(file, blogs));
 		} finally {
 			this.busyOperations--;
 		}
@@ -2783,7 +2793,7 @@ export default class GhostWriterManagerPlugin extends Plugin {
 				}
 				for (const blog of this.settings.blogs) {
 					const domSuffix = this.blogKeyFor(blog);
-					const srcSuffixes = new Set<string>([this.blogKeySuffix(blog.name), ...(blog.aliases ?? []).map(a => this.blogKeySuffix(a))]);
+					const srcSuffixes = new Set<string>([this.blogKeySuffix(blog.name), ...ownAliases(blog, this.settings.blogs).map(a => this.blogKeySuffix(a))]);
 					srcSuffixes.delete(domSuffix);
 					for (const srcSuffix of srcSuffixes) {
 						for (const base of ['id', 'public_url']) {

@@ -1,5 +1,5 @@
 import { App, TFile, Notice, parseYaml } from 'obsidian';
-import { GhostAPIClient } from '../ghost/api-client';
+import { GhostAPIClient, GhostPostNotFoundError } from '../ghost/api-client';
 import { GhostWriterSettings, GhostPost, GhostPostWrite } from '../types';
 import { parseGhostMetadata, extractContent, updateFrontmatterWithGhostId, updateFrontmatterWithGhostUrl, upsertGhostMetadata, splitFrontmatter, joinFrontmatter, yamlString, yamlStringArray } from '../frontmatter-parser';
 import { generateSlug, normalizePaywallMarker } from '../converters/markdown-to-html';
@@ -370,14 +370,33 @@ export class SyncEngine {
 			if (targetId) {
 				// Update existing post (matched by ghost_id or adopted via slug)
 				console.debug(`[Ghost Sync] Updating post ${targetId}`);
-				const updateResult = await this.ghostClient.updatePost(targetId, postData, {
+				const updateOptions = {
 					visibility: provenanceImprint.visibility,
 					presentation: provenanceImprint.presentation,
 					verifyRemoteContent: this.settings.verifyGhostContentOnSync,
 					allowedExistingGitCommit: noteVersion?.kind === 'git'
 						? noteVersion.previousNoteCommit
 						: undefined
-				});
+				};
+				let updateResult;
+				try {
+					updateResult = await this.ghostClient.updatePost(targetId, postData, updateOptions);
+				} catch (error) {
+					// A per-blog id this blog does not have (recorded from another blog,
+					// or the post was deleted there). Find this blog's post by the
+					// note's slug instead. Nothing is created here: with no post under
+					// that slug the sync fails and says which id to remove.
+					if (!(error instanceof GhostPostNotFoundError) || targetId !== this.activeKnownId) throw error;
+					const blogLabel = this.activeBlogName || ghostHostname(this.activeBaseUrl) || 'this blog';
+					// Only a slug set on the note: a title-derived one could match an unrelated post.
+					const bySlug = explicitSlug ? await this.ghostClient.getPostBySlug(slug) : null;
+					if (!bySlug) {
+						throw new Error(`${blogLabel} has no post with id ${targetId}${explicitSlug ? ` and none with slug "${slug}"` : ''}. Remove ${this.settings.yamlPrefix}id_${this.activeBlogKeySuffix()} from the note to publish it there as a new post.`);
+					}
+					console.debug(`[Ghost Sync] Id ${targetId} is not on ${blogLabel}; using its post with slug '${slug}' (${bySlug.id})`);
+					targetId = bySlug.id;
+					updateResult = await this.ghostClient.updatePost(targetId, postData, updateOptions);
+				}
 				ghostPost = updateResult.post;
 				const blogName = this.activeBlogName || ghostHostname(this.activeBaseUrl) || 'Ghost';
 				if (this.settings.showSyncNotifications) {

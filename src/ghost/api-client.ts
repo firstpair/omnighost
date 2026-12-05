@@ -70,6 +70,14 @@ interface PreparedImageUpload {
  * Ghost Admin API Client
  * Uses Obsidian's requestUrl instead of fetch to bypass CORS
  */
+/** The blog has no post with this id: deleted there, or an id that belongs to another blog. */
+export class GhostPostNotFoundError extends Error {
+	constructor(readonly postId: string) {
+		super(`Failed to fetch post: 404 (no post ${postId} on this blog)`);
+		this.name = 'GhostPostNotFoundError';
+	}
+}
+
 export class GhostAPIClient {
 	private apiUrl: string;
 	private apiKey: string;
@@ -544,6 +552,9 @@ export class GhostAPIClient {
 			const endpoint = `/posts/${postId}/?formats=html,lexical&include=tags`;
 			const response = await this.makeRequest(endpoint);
 
+			if (response.status === 404) {
+				throw new GhostPostNotFoundError(postId);
+			}
 			if (response.status !== 200) {
 				throw new Error(`Failed to fetch post: ${response.status} ${response.text}`);
 			}
