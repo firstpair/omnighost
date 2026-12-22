@@ -32,6 +32,75 @@ function listItemTexts(list: LexicalNode): string[] {
 	return (list.children ?? []).map(nodeText);
 }
 
+void test('publishes the Jonah identifiers as literal inline code in prose and links', () => {
+	const identifiers = [
+		'both_fish_words', 'h.resolve_right failed', 'Or-resolve_right',
+		'erase_difference', 'west_he 3 0', 'west_en 3 1', 'one_test_suffices'
+	];
+	const paragraph = firstBlock([
+		'[Read `both_fish_words`](https://bible.yachts/#proofs?q=both_fish_words).',
+		'Find `h.resolve_right failed` and `Or-resolve_right`.',
+		'Try `erase_difference`. Compare `west_he 3 0` to `west_en 3 1`.',
+		'[The third, `one_test_suffices`](https://talmud.name/guide#case/Ox).'
+	].join(' '));
+	const children = paragraph.children ?? [];
+	assert.deepEqual(children.filter(n => n.type === 'link').map(n => n.url), [
+		'https://bible.yachts/#proofs?q=both_fish_words', 'https://talmud.name/guide#case/Ox'
+	]);
+	const leaves = children.flatMap(n => n.children ?? [n]);
+	assert.deepEqual(leaves.filter(n => n.format === 16).map(n => n.text), identifiers);
+	assert.equal(leaves.some(n => n.format === 2), false);
+	assert.equal(nodeText(paragraph), 'Read both_fish_words. Find h.resolve_right failed and Or-resolve_right. ' +
+		'Try erase_difference. Compare west_he 3 0 to west_en 3 1. The third, one_test_suffices.');
+});
+
+void test('keeps code opaque to emphasis, internal marker syntax and links', () => {
+	const literal = '_x_ **y** {{CODE}} [text](a_b_c) דָּג';
+	const paragraph = firstBlock('_Before_ `' + literal + '` **after**.');
+	assert.deepEqual(paragraph.children?.map(n => [n.text, n.format]), [
+		['Before', 2], [' ', 0], [literal, 16], [' ', 0], ['after', 1], ['.', 0]
+	]);
+});
+
+void test('matches backtick runs by length and keeps unmatched delimiters visible', () => {
+	const paragraph = firstBlock('Use `` `a_b_c` `` then `x ** y`. Keep `unfinished.');
+	assert.deepEqual(paragraph.children?.map(n => [n.text, n.format]), [
+		['Use ', 0], ['`a_b_c`', 16], [' then ', 0], ['x ** y', 16], ['. Keep `unfinished.', 0]
+	]);
+});
+
+void test('ignores link punctuation within code, including in an outer link label', () => {
+	const paragraph = firstBlock('`[a](b)` [see [part 1] `a](b_c)` now](https://example.com/a_(b_c))');
+	assert.deepEqual(paragraph.children?.map(n => n.type), ['extended-text', 'extended-text', 'link']);
+	const link = paragraph.children?.[2];
+	assert.equal(link?.url, 'https://example.com/a_(b_c)');
+	assert.deepEqual(link?.children?.map(n => [n.text, n.format]), [
+		['see [part 1] ', 0], ['a](b_c)', 16], [' now', 0]
+	]);
+});
+
+void test('keeps emphasis around code while ignoring the delimiters inside it', () => {
+	const paragraph = firstBlock('_See `x_y_z` here_ and **`a**b`**.');
+	assert.deepEqual(paragraph.children?.map(n => [n.text, n.format]), [
+		['See ', 2], ['x_y_z', 18], [' here', 2], [' and ', 0], ['a**b', 17], ['.', 0]
+	]);
+	const table = firstBlock('| Name | Value |\n| --- | --- |\n| A | **`a**b`** |');
+	assert.ok(table.html?.includes('<strong><code>a**b</code></strong>'));
+});
+
+void test('keeps code spans in headings, lists and quotations', () => {
+	for (const prefix of ['## ', '- ', '1. ', '> ']) {
+		const block = firstBlock(prefix + 'Try `a_b_c` and `דָּג_א_ב`.');
+		assert.equal(nodeText(block), 'Try a_b_c and דָּג_א_ב.');
+	}
+});
+
+void test('uses the same literal code rules in table cells and still escapes HTML', () => {
+	const table = firstBlock('| Name | Value |\n| --- | --- |\n| `x_y_z` | [`<a_b_c> & *`](https://example.com/a_b_c) |');
+	assert.match(table.html ?? '', /<code>x_y_z<\/code>/);
+	assert.ok(table.html?.includes('<a href="https://example.com/a_b_c"><code>&lt;a_b_c&gt; &amp; *</code></a>'));
+});
+
 void test('keeps underscores inside link URLs opaque', () => {
 	const heading = firstBlock(
 		'### 9. [Rust Confessional: A Durable Agentic Loop on Temporal — Melanie Warrick and Melissa Herrera](https://www.youtube.com/watch?v=_t_Rxf8Z4mU)'

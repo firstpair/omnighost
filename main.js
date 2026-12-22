@@ -1760,6 +1760,9 @@ function unescapeHtml(text) {
 // src/converters/markdown-to-lexical.ts
 var UNORDERED_LIST_ITEM_PATTERN = /^[*\-+]\s+(.*)$/;
 var ORDERED_LIST_ITEM_PATTERN = /^\d+\.\s+(.*)$/;
+var BOLD = 1;
+var ITALIC = 2;
+var CODE = 16;
 function markdownToLexical(markdown) {
   var _a;
   const nodes = [];
@@ -2055,13 +2058,14 @@ function inlineLexicalNodeToHtml(node) {
     const label = ((_a = node.children) != null ? _a : []).map(inlineLexicalNodeToHtml).join("");
     return `<a href="${escapeHtmlAttribute2(safeTableHref((_b = node.url) != null ? _b : ""))}">${label}</a>`;
   }
-  const text = escapeHtml((_c = node.text) != null ? _c : "");
-  if (node.format === 1)
-    return `<strong>${text}</strong>`;
-  if (node.format === 2)
-    return `<em>${text}</em>`;
-  if (node.format === 16)
-    return `<code>${text}</code>`;
+  let text = escapeHtml((_c = node.text) != null ? _c : "");
+  const format = typeof node.format === "number" ? node.format : 0;
+  if (format & CODE)
+    text = `<code>${text}</code>`;
+  if (format & ITALIC)
+    text = `<em>${text}</em>`;
+  if (format & BOLD)
+    text = `<strong>${text}</strong>`;
   return text;
 }
 function safeTableHref(value) {
@@ -2203,155 +2207,138 @@ function createPaywall() {
     version: 1
   };
 }
-function parseInlineFormatting(text) {
-  const nodes = [];
-  let linkEnd = 0;
-  let linkMatch;
-  while ((linkMatch = findNextInlineMarkdownLink(text, linkEnd)) !== null) {
-    if (linkMatch.start > linkEnd) {
-      nodes.push(...parseInlineText(text.slice(linkEnd, linkMatch.start)));
+function indexCodeSpans(text) {
+  const spans = /* @__PURE__ */ new Map();
+  const nextRun = /* @__PURE__ */ new Map();
+  let end = text.length;
+  while (end > 0) {
+    if (text[end - 1] !== "`") {
+      end--;
+      continue;
     }
-    nodes.push({
+    let start = end - 1;
+    while (start > 0 && text[start - 1] === "`")
+      start--;
+    let slash = start;
+    while (slash > 0 && text[slash - 1] === "\\")
+      slash--;
+    const opener = start + (start - slash) % 2;
+    const width = end - opener;
+    const close = nextRun.get(width);
+    if (close !== void 0) {
+      spans.set(opener, { contentStart: end, contentEnd: close, end: close + width });
+    }
+    nextRun.set(end - start, start);
+    end = start;
+  }
+  return spans;
+}
+function inlineText(text, format) {
+  return { type: "extended-text", text, version: 1, format, detail: 0, mode: "normal", style: "" };
+}
+function visibleMarkup(text, spans) {
+  if (!spans.size)
+    return text;
+  const markup = text.split("");
+  for (let i = 0; i < text.length; i++) {
+    const span = spans.get(i);
+    if (!span)
+      continue;
+    markup.fill(" ", i, span.end);
+    i = span.end - 1;
+  }
+  return markup.join("");
+}
+function parseInlineFormatting(text) {
+  const spans = indexCodeSpans(text);
+  const markup = visibleMarkup(text, spans);
+  function append(nodes, start, end, format) {
+    let from2 = start;
+    for (let i = start; i < end; i++) {
+      const span = spans.get(i);
+      if (!span)
+        continue;
+      if (i > from2)
+        nodes.push(inlineText(text.slice(from2, i), format));
+      let code = text.slice(span.contentStart, span.contentEnd);
+      if (code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code)) {
+        code = code.slice(1, -1);
+      }
+      nodes.push(inlineText(code, format | CODE));
+      from2 = span.end;
+      i = from2 - 1;
+    }
+    if (from2 < end)
+      nodes.push(inlineText(text.slice(from2, end), format));
+  }
+  function parseRange(start, end) {
+    if (start === end)
+      return [inlineText("", 0)];
+    const nodes = [];
+    const emphasis = /(\*\*|__|\*|_)(.+?)\1/g;
+    const segment = markup.slice(start, end);
+    let from2 = start;
+    let match;
+    while ((match = emphasis.exec(segment)) !== null) {
+      const open = start + match.index;
+      const width = match[1].length;
+      append(nodes, from2, open, 0);
+      from2 = start + emphasis.lastIndex;
+      append(nodes, open + width, from2 - width, width === 2 ? BOLD : ITALIC);
+    }
+    append(nodes, from2, end, 0);
+    return nodes;
+  }
+  const result = [];
+  const labels = [];
+  let from = 0;
+  for (let i = 0; i < markup.length; i++) {
+    if (markup[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (markup[i] === "[")
+      labels.push(i);
+    if (markup[i] !== "]")
+      continue;
+    const label = labels.pop();
+    if (label === void 0 || markup[i + 1] !== "(")
+      continue;
+    const close = findDestinationEnd(text, i + 2);
+    if (close < 0)
+      continue;
+    if (from < label)
+      result.push(...parseRange(from, label));
+    result.push({
       type: "link",
-      url: linkMatch.url,
+      url: text.slice(i + 2, close),
       rel: null,
       target: null,
       title: null,
       version: 1,
-      children: parseInlineText(linkMatch.label),
+      children: parseRange(label + 1, i),
       direction: "ltr"
     });
-    linkEnd = linkMatch.end;
+    i = close;
+    from = close + 1;
+    labels.length = 0;
   }
-  if (linkEnd < text.length) {
-    nodes.push(...parseInlineText(text.slice(linkEnd)));
-  }
-  if (nodes.length === 0) {
-    return parseInlineText(text);
-  }
-  return nodes;
+  if (from < text.length || result.length === 0)
+    result.push(...parseRange(from, text.length));
+  return result;
 }
-function findNextInlineMarkdownLink(text, fromIndex) {
-  let labelStart = text.indexOf("[", fromIndex);
-  while (labelStart >= 0) {
-    const labelEnd = text.indexOf("](", labelStart + 1);
-    if (labelEnd < 0)
-      return null;
-    const destinationStart = labelEnd + 2;
-    let depth = 1;
-    for (let index = destinationStart; index < text.length; index++) {
-      if (text[index] === "\\") {
-        index++;
-        continue;
-      }
-      if (text[index] === "(") {
-        depth++;
-        continue;
-      }
-      if (text[index] !== ")")
-        continue;
-      depth--;
-      if (depth === 0 && index > destinationStart) {
-        return {
-          start: labelStart,
-          end: index + 1,
-          label: text.slice(labelStart + 1, labelEnd),
-          url: text.slice(destinationStart, index)
-        };
-      }
-    }
-    labelStart = text.indexOf("[", labelStart + 1);
-  }
-  return null;
-}
-function parseInlineText(text) {
-  const nodes = [];
-  let current = text;
-  current = current.replace(/\*\*(.+?)\*\*/g, (_, content) => {
-    return `{{BOLD}}${content}{{/BOLD}}`;
-  });
-  current = current.replace(/__(.+?)__/g, (_, content) => {
-    return `{{BOLD}}${content}{{/BOLD}}`;
-  });
-  current = current.replace(/\*(.+?)\*/g, (_, content) => {
-    return `{{ITALIC}}${content}{{/ITALIC}}`;
-  });
-  current = current.replace(/_(.+?)_/g, (_, content) => {
-    return `{{ITALIC}}${content}{{/ITALIC}}`;
-  });
-  current = current.replace(/`(.+?)`/g, (_, content) => {
-    return `{{CODE}}${content}{{/CODE}}`;
-  });
-  const segments = current.split(/(\{\{[^}]+\}\})/g);
-  let i = 0;
-  while (i < segments.length) {
-    const segment = segments[i];
-    if (segment.startsWith("{{BOLD}}")) {
+function findDestinationEnd(text, start) {
+  let depth = 1;
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === "\\") {
       i++;
-      nodes.push({
-        type: "extended-text",
-        text: segments[i],
-        version: 1,
-        format: 1,
-        // Bold
-        detail: 0,
-        mode: "normal",
-        style: ""
-      });
-      i += 2;
-    } else if (segment.startsWith("{{ITALIC}}")) {
-      i++;
-      nodes.push({
-        type: "extended-text",
-        text: segments[i],
-        version: 1,
-        format: 2,
-        // Italic
-        detail: 0,
-        mode: "normal",
-        style: ""
-      });
-      i += 2;
-    } else if (segment.startsWith("{{CODE}}")) {
-      i++;
-      nodes.push({
-        type: "extended-text",
-        text: segments[i],
-        version: 1,
-        format: 16,
-        // Code
-        detail: 0,
-        mode: "normal",
-        style: ""
-      });
-      i += 2;
-    } else if (segment && !segment.startsWith("{{")) {
-      nodes.push({
-        type: "extended-text",
-        text: segment,
-        version: 1,
-        format: 0,
-        detail: 0,
-        mode: "normal",
-        style: ""
-      });
-      i++;
-    } else {
-      i++;
+    } else if (text[i] === "(") {
+      depth++;
+    } else if (text[i] === ")" && --depth === 0) {
+      return i > start ? i : -1;
     }
   }
-  if (nodes.length === 0) {
-    nodes.push({
-      type: "extended-text",
-      text,
-      version: 1,
-      format: 0,
-      detail: 0,
-      mode: "normal",
-      style: ""
-    });
-  }
-  return nodes;
+  return -1;
 }
 function proofSelector(lean, antt, line) {
   const name = "og-proof-" + line;

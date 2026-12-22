@@ -44,6 +44,11 @@ interface LexicalDocument {
 const UNORDERED_LIST_ITEM_PATTERN = /^[*\-+]\s+(.*)$/;
 const ORDERED_LIST_ITEM_PATTERN = /^\d+\.\s+(.*)$/;
 
+// Lexical text formats are bit flags, including when code inherits emphasis.
+const BOLD = 1;
+const ITALIC = 2;
+const CODE = 16;
+
 /**
  * Convert markdown to Lexical format
  * Skips the first H1 heading (as it's used for the title field)
@@ -404,10 +409,11 @@ function inlineLexicalNodeToHtml(node: LexicalNode): string {
 		return `<a href="${escapeHtmlAttribute(safeTableHref(node.url ?? ''))}">${label}</a>`;
 	}
 
-	const text = escapeHtml(node.text ?? '');
-	if (node.format === 1) return `<strong>${text}</strong>`;
-	if (node.format === 2) return `<em>${text}</em>`;
-	if (node.format === 16) return `<code>${text}</code>`;
+	let text = escapeHtml(node.text ?? '');
+	const format = typeof node.format === 'number' ? node.format : 0;
+	if (format & CODE) text = `<code>${text}</code>`;
+	if (format & ITALIC) text = `<em>${text}</em>`;
+	if (format & BOLD) text = `<strong>${text}</strong>`;
 	return text;
 }
 
@@ -592,194 +598,152 @@ function createPaywall(): LexicalNode {
 	};
 }
 
-/**
- * Parse inline formatting (bold, italic, code, links)
- */
-function parseInlineFormatting(text: string): LexicalNode[] {
-	const nodes: LexicalNode[] = [];
-	let linkEnd = 0;
-	let linkMatch: InlineMarkdownLink | null;
+interface CodeSpan {
+	contentStart: number;
+	contentEnd: number;
+	end: number;
+}
 
-	// Links must be isolated before parsing emphasis. URLs are opaque data, not
-	// Markdown prose: a valid URL such as a YouTube id containing `_t_` must not
-	// be interpreted as italic markup. Formatting still applies to link labels.
-	while ((linkMatch = findNextInlineMarkdownLink(text, linkEnd)) !== null) {
-		if (linkMatch.start > linkEnd) {
-			nodes.push(...parseInlineText(text.slice(linkEnd, linkMatch.start)));
+/**
+ * A run of backticks closes at the next run of exactly the same length.
+ * Index runs from the right so unmatched openers don't rescan the paragraph.
+ * A backslash can escape an opening tick, but is literal inside a code span.
+ */
+function indexCodeSpans(text: string): Map<number, CodeSpan> {
+	const spans = new Map<number, CodeSpan>();
+	const nextRun = new Map<number, number>();
+	let end = text.length;
+	while (end > 0) {
+		if (text[end - 1] !== '`') {
+			end--;
+			continue;
 		}
 
-		nodes.push({
+		let start = end - 1;
+		while (start > 0 && text[start - 1] === '`') start--;
+		let slash = start;
+		while (slash > 0 && text[slash - 1] === '\\') slash--;
+		const opener = start + (start - slash) % 2;
+		const width = end - opener;
+		const close = nextRun.get(width);
+		if (close !== undefined) {
+			spans.set(opener, { contentStart: end, contentEnd: close, end: close + width });
+		}
+		nextRun.set(end - start, start);
+		end = start;
+	}
+	return spans;
+}
+
+function inlineText(text: string, format: number): LexicalNode {
+	return { type: 'extended-text', text, version: 1, format, detail: 0, mode: 'normal', style: '' };
+}
+
+// Hide all delimiter characters in code while preserving UTF-16 offsets.
+// Only the original text is ever copied into Lexical nodes.
+function visibleMarkup(text: string, spans: Map<number, CodeSpan>): string {
+	if (!spans.size) return text;
+	const markup = text.split('');
+	for (let i = 0; i < text.length; i++) {
+		const span = spans.get(i);
+		if (!span) continue;
+		markup.fill(' ', i, span.end);
+		i = span.end - 1;
+	}
+	return markup.join('');
+}
+
+function parseInlineFormatting(text: string): LexicalNode[] {
+	const spans = indexCodeSpans(text);
+	const markup = visibleMarkup(text, spans);
+
+	function append(nodes: LexicalNode[], start: number, end: number, format: number): void {
+		let from = start;
+		for (let i = start; i < end; i++) {
+			const span = spans.get(i);
+			if (!span) continue;
+
+			if (i > from) nodes.push(inlineText(text.slice(from, i), format));
+			let code = text.slice(span.contentStart, span.contentEnd);
+			// Markdown removes one padding space per side unless all are spaces.
+			if (code.startsWith(' ') && code.endsWith(' ') && /[^ ]/.test(code)) {
+				code = code.slice(1, -1);
+			}
+			nodes.push(inlineText(code, format | CODE));
+			from = span.end;
+			i = from - 1;
+		}
+		if (from < end) nodes.push(inlineText(text.slice(from, end), format));
+	}
+
+	function parseRange(start: number, end: number): LexicalNode[] {
+		if (start === end) return [inlineText('', 0)];
+		const nodes: LexicalNode[] = [];
+		const emphasis = /(\*\*|__|\*|_)(.+?)\1/g;
+		const segment = markup.slice(start, end);
+		let from = start;
+		let match: RegExpExecArray | null;
+		while ((match = emphasis.exec(segment)) !== null) {
+			const open = start + match.index;
+			const width = match[1].length;
+			append(nodes, from, open, 0);
+			from = start + emphasis.lastIndex;
+			append(nodes, open + width, from - width, width === 2 ? BOLD : ITALIC);
+		}
+		append(nodes, from, end, 0);
+		return nodes;
+	}
+
+	// Brackets in code cannot start or end a link. Apply the same rules to
+	// the label as to prose while leaving the destination completely opaque.
+	const result: LexicalNode[] = [];
+	const labels: number[] = [];
+	let from = 0;
+	for (let i = 0; i < markup.length; i++) {
+		if (markup[i] === '\\') {
+			i++;
+			continue;
+		}
+		if (markup[i] === '[') labels.push(i);
+		if (markup[i] !== ']') continue;
+		const label = labels.pop();
+		if (label === undefined || markup[i + 1] !== '(') continue;
+
+		const close = findDestinationEnd(text, i + 2);
+		if (close < 0) continue;
+		if (from < label) result.push(...parseRange(from, label));
+		result.push({
 			type: 'link',
-			url: linkMatch.url,
+			url: text.slice(i + 2, close),
 			rel: null,
 			target: null,
 			title: null,
 			version: 1,
-			children: parseInlineText(linkMatch.label),
+			children: parseRange(label + 1, i),
 			direction: 'ltr'
 		});
-		linkEnd = linkMatch.end;
+		i = close;
+		from = close + 1;
+		labels.length = 0; // Links cannot contain other links.
 	}
 
-	if (linkEnd < text.length) {
-		nodes.push(...parseInlineText(text.slice(linkEnd)));
-	}
-
-	if (nodes.length === 0) {
-		return parseInlineText(text);
-	}
-
-	return nodes;
+	if (from < text.length || result.length === 0) result.push(...parseRange(from, text.length));
+	return result;
 }
 
-interface InlineMarkdownLink {
-	start: number;
-	end: number;
-	label: string;
-	url: string;
-}
-
-/** Find a Markdown inline link while consuming balanced URL parentheses. */
-function findNextInlineMarkdownLink(text: string, fromIndex: number): InlineMarkdownLink | null {
-	let labelStart = text.indexOf('[', fromIndex);
-
-	while (labelStart >= 0) {
-		const labelEnd = text.indexOf('](', labelStart + 1);
-		if (labelEnd < 0) return null;
-
-		const destinationStart = labelEnd + 2;
-		let depth = 1;
-		for (let index = destinationStart; index < text.length; index++) {
-			if (text[index] === '\\') {
-				index++;
-				continue;
-			}
-			if (text[index] === '(') {
-				depth++;
-				continue;
-			}
-			if (text[index] !== ')') continue;
-
-			depth--;
-			if (depth === 0 && index > destinationStart) {
-				return {
-					start: labelStart,
-					end: index + 1,
-					label: text.slice(labelStart + 1, labelEnd),
-					url: text.slice(destinationStart, index)
-				};
-			}
-		}
-
-		labelStart = text.indexOf('[', labelStart + 1);
-	}
-
-	return null;
-}
-
-/** Parse formatting in ordinary text after links and their URLs are isolated. */
-function parseInlineText(text: string): LexicalNode[] {
-	const nodes: LexicalNode[] = [];
-	let current = text;
-
-	// Simple parser for inline formatting
-	// This is a basic implementation - can be enhanced later
-
-	// Replace **bold** and __bold__
-	current = current.replace(/\*\*(.+?)\*\*/g, (_, content) => {
-		return `{{BOLD}}${content}{{/BOLD}}`;
-	});
-	current = current.replace(/__(.+?)__/g, (_, content) => {
-		return `{{BOLD}}${content}{{/BOLD}}`;
-	});
-
-	// Replace *italic* and _italic_
-	current = current.replace(/\*(.+?)\*/g, (_, content) => {
-		return `{{ITALIC}}${content}{{/ITALIC}}`;
-	});
-	current = current.replace(/_(.+?)_/g, (_, content) => {
-		return `{{ITALIC}}${content}{{/ITALIC}}`;
-	});
-
-	// Replace `code`
-	current = current.replace(/`(.+?)`/g, (_, content) => {
-		return `{{CODE}}${content}{{/CODE}}`;
-	});
-
-	// Parse the marked-up text
-	const segments = current.split(/(\{\{[^}]+\}\})/g);
-
-	let i = 0;
-	while (i < segments.length) {
-		const segment = segments[i];
-
-		if (segment.startsWith('{{BOLD}}')) {
+/** Consume balanced parentheses in a Markdown link destination. */
+function findDestinationEnd(text: string, start: number): number {
+	let depth = 1;
+	for (let i = start; i < text.length; i++) {
+		if (text[i] === '\\') {
 			i++;
-			nodes.push({
-				type: 'extended-text',
-				text: segments[i],
-				version: 1,
-				format: 1, // Bold
-				detail: 0,
-				mode: 'normal',
-				style: ''
-			});
-			i += 2; // Skip {{/BOLD}}
-		} else if (segment.startsWith('{{ITALIC}}')) {
-			i++;
-			nodes.push({
-				type: 'extended-text',
-				text: segments[i],
-				version: 1,
-				format: 2, // Italic
-				detail: 0,
-				mode: 'normal',
-				style: ''
-			});
-			i += 2; // Skip {{/ITALIC}}
-		} else if (segment.startsWith('{{CODE}}')) {
-			i++;
-			nodes.push({
-				type: 'extended-text',
-				text: segments[i],
-				version: 1,
-				format: 16, // Code
-				detail: 0,
-				mode: 'normal',
-				style: ''
-			});
-			i += 2; // Skip {{/CODE}}
-		} else if (segment && !segment.startsWith('{{')) {
-			// Regular text
-			nodes.push({
-				type: 'extended-text',
-				text: segment,
-				version: 1,
-				format: 0,
-				detail: 0,
-				mode: 'normal',
-				style: ''
-			});
-			i++;
-		} else {
-			i++;
+		} else if (text[i] === '(') {
+			depth++;
+		} else if (text[i] === ')' && --depth === 0) {
+			return i > start ? i : -1;
 		}
 	}
-
-	// If no nodes were created, add a simple text node
-	if (nodes.length === 0) {
-		nodes.push({
-			type: 'extended-text',
-			text: text,
-			version: 1,
-			format: 0,
-			detail: 0,
-			mode: 'normal',
-			style: ''
-		});
-	}
-
-	return nodes;
+	return -1;
 }
 
 
