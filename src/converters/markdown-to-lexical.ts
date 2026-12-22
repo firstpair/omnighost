@@ -3,6 +3,8 @@
  * Lexical is a JSON-based editor format used by Ghost
  */
 
+import { parseYouTubeLine, youTubeCard } from './youtube';
+
 interface LexicalNode {
 	type: string;
 	version?: number;
@@ -35,6 +37,9 @@ interface LexicalNode {
 	paywall?: boolean;
 	// HTML card fields
 	html?: string;
+	// Embed card fields
+	embedType?: string;
+	metadata?: Record<string, string | number>;
 }
 
 interface LexicalDocument {
@@ -177,6 +182,15 @@ export function markdownToLexical(markdown: string): string {
 			continue;
 		}
 
+		// A YouTube video. This precedes images because `![title](link)` is
+		// also how Obsidian embeds a video.
+		const video = parseYouTubeLine(line);
+		if (video) {
+			nodes.push(youTubeCard(video, escapeHtmlAttribute));
+			i++;
+			continue;
+		}
+
 		// Image (standalone on its own line)
 		const imageMatch = line.match(/^!\[([^\]]*)\]\(([^)]+)\)\s*$/);
 		if (imageMatch) {
@@ -263,6 +277,7 @@ function isStandaloneBlockStart(line: string): boolean {
 	if (line.startsWith('```')) return true;
 	if (line.startsWith('>')) return true;
 	if (/^!\[([^\]]*)\]\(([^)]+)\)\s*$/.test(line)) return true;
+	if (parseYouTubeLine(line)) return true;
 	return false;
 }
 

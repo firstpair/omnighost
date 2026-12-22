@@ -5,6 +5,8 @@
  * imported from Ghost is readable and editable in Obsidian.
  */
 
+import { parseYouTubeLine, youTubeUrl } from './youtube';
+
 /**
  * Convert a Ghost HTML string to Markdown.
  */
@@ -90,13 +92,21 @@ export function htmlToMarkdown(html: string): string {
 	md = md.replace(/<img[^>]+alt="([^"]*)"[^>]+src="([^"]*)"[^>]*\/?>/gi, '![$1]($2)');
 	md = md.replace(/<img[^>]+src="([^"]*)"[^>]*\/?>/gi, '![]($1)');
 
+	// ── Videos ──────────────────────────────────────────────────────────────
+	// Recover the form that Obsidian displays and that publishes as a card.
+	md = md.replace(/<iframe\s[^>]*>\s*<\/iframe>/gi, player => {
+		const video = parseYouTubeLine(player);
+		return video ? `\n\n![${video.title.replace(/[[\]]/g, '')}](${youTubeUrl(video)})\n\n` : player;
+	});
+
 	// ── Figures (Ghost wraps images in <figure>) ─────────────────────────
 	md = md.replace(/<figure[^>]*>([\s\S]*?)<\/figure>/gi, (_: string, inner: string) => {
 		// figcaption becomes italic text under the image
 		const captionMatch = inner.match(/<figcaption[^>]*>([\s\S]*?)<\/figcaption>/i);
 		const imgMd = inner.replace(/<figcaption[\s\S]*?<\/figcaption>/gi, '').trim();
 		const captionText = captionMatch ? `\n*${stripTags(captionMatch[1]).trim()}*` : '';
-		return `${imgMd}${captionText}\n`;
+		// Text right under a video would join its block, so leave a blank line.
+		return `${imgMd}${captionText}${parseYouTubeLine(imgMd) ? '\n\n' : '\n'}`;
 	});
 
 	// ── Inline formatting ───────────────────────────────────────────────────

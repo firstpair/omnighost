@@ -328,3 +328,34 @@ void test('paired Lean and AnTT listings switch languages and round trip as sour
 	assert.equal(blocks(pair.slice(0,-3)).length, 2);
 	assert.ok(!firstBlock(pair.replace('a < b','</code><script>')).html?.includes('<script>'));
 });
+
+const PLAYER = '<iframe width="560" height="315" src="https://www.youtube.com/embed/Qob4Z0yWqVM" title="Vox &amp; &quot;VS Code&quot;" frameborder="0" allow="autoplay; web-share" allowfullscreen></iframe>';
+
+void test('a YouTube video on its own line becomes a Ghost embed card', () => {
+	for (const line of [
+		'https://www.youtube.com/watch?v=Qob4Z0yWqVM', 'https://youtu.be/Qob4Z0yWqVM?si=abc', '<https://youtu.be/Qob4Z0yWqVM>',
+		'https://www.youtube.com/live/Qob4Z0yWqVM', 'https://m.youtube.com/shorts/Qob4Z0yWqVM',
+		'![Vox](https://youtu.be/Qob4Z0yWqVM)', PLAYER, `  ${PLAYER}  `,
+	]) {
+		const [before, card, after] = blocks(`Before\n${line}\nafter`) as unknown as Record<string, unknown>[];
+		assert.equal(before.type, 'paragraph');
+		assert.equal(card.type, 'embed', line);
+		assert.equal(card.embedType, 'video');
+		assert.equal(card.url, 'https://www.youtube.com/watch?v=Qob4Z0yWqVM');
+		assert.match(String(card.html), /^<iframe [^<>]*src="https:\/\/www\.youtube\.com\/embed\/Qob4Z0yWqVM\?feature=oembed"[^<>]*><\/iframe>$/);
+		assert.equal(after.type, 'paragraph');
+	}
+	assert.match(String(firstBlock(PLAYER).html), /title="Vox &amp; &quot;VS Code&quot;"/);
+	assert.match(String(firstBlock('https://youtu.be/Qob4Z0yWqVM?t=1m30s').html), /oembed&amp;start=90"/);
+});
+
+void test('other links, images, code and unknown players keep their meaning', () => {
+	assert.equal(firstBlock('[Watch](https://youtu.be/Qob4Z0yWqVM)').children?.[0].type, 'link');
+	assert.equal(firstBlock('See https://youtu.be/Qob4Z0yWqVM now').type, 'paragraph');
+	assert.equal(firstBlock('```\n' + PLAYER + '\n```').type, 'codeblock');
+	assert.equal(firstBlock('![Alt](https://example.com/a.png)').type, 'image');
+	for (const line of ['https://youtube.com.example.org/watch?v=Qob4Z0yWqVM', 'https://www.youtube.com/playlist?list=PL1',
+		'https://youtu.be/short', '<iframe src="https://example.com/embed/Qob4Z0yWqVM"></iframe>']) {
+		assert.equal(firstBlock(line).type, 'paragraph', line);
+	}
+});

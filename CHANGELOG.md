@@ -7,7 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.6] - 2026-12-22
+
 ### Fixed
+- A YouTube video on a line of its own is now published as a native Ghost embed card. A pasted `<iframe>` used to appear in the post as text, a bare link stayed plain text and Obsidian's `![title](link)` became a broken image. A video is never taken as the cover image, and importing a post brings the video back in Obsidian's form.
 - Inline code now keeps underscores, asterisks and literal link syntax when publishing to Ghost, including in link labels and table cells. Identifiers such as `both_fish_words` stay intact.
 - Syncs run one at a time. The sync engine keeps the blog it is talking to as shared state, and nothing stopped two syncs from overlapping: each blog's periodic timer fires at the same moment, and a manual sync could start under them. An overlapping sync repointed the engine while another had a request in flight, so a post could be looked up, updated or created on the wrong blog, and its id recorded under another blog's `g_id_<domain>` key. A note published to three blogs ended up with a second copy on one blog whose id was stored as a different blog's, and every later sync to that blog failed with a 404. All syncs and seed-from-Ghost now go through one queue.
 - A per-blog id that the blog does not have no longer fails the sync forever. When Ghost answers 404 for a stored `g_id_<domain>`, the post is looked up on that blog by the note's own `g_slug` and updated, and the note's id and URLs for that blog are corrected. Nothing is created in this case: if no post has that slug, the sync fails and names the property to remove.

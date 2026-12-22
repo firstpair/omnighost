@@ -2,6 +2,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { htmlToMarkdown } from './html-to-markdown';
+import { markdownToLexical } from './markdown-to-lexical';
 
 void test('ends a Ghost code block before the following paragraph', () => {
 	const html = '<pre><code class="language-python">spark = (\n    SparkSession.builder\n)</code></pre><p>The protocol boundary lets Sail replace the engine.</p><h2>Why Replace the Engine</h2>';
@@ -73,4 +74,11 @@ void test('decodes the entities emitted by table HTML escaping', () => {
 		htmlToMarkdown(html),
 		"| Owner | State |\n| --- | --- |\n| Agent's | <ready> & safe |"
 	);
+});
+
+void test('a published YouTube card returns as an Obsidian embed and publishes unchanged', () => {
+	const source = '![Vox in VS Code](https://www.youtube.com/watch?v=Qob4Z0yWqVM&t=90s)';
+	const card = (JSON.parse(markdownToLexical(source)) as { root: { children: { html: string }[] } }).root.children[0];
+	const page = `<p>Before</p><figure class="kg-card kg-embed-card">${card.html}</figure><p>After</p>`;
+	assert.equal(htmlToMarkdown(page), `Before\n\n${source}\n\nAfter`);
 });

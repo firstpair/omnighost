@@ -1603,6 +1603,85 @@ function generateSlug(title) {
   return title.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 }
 
+// src/converters/youtube.ts
+var HOSTS = /* @__PURE__ */ new Set(["youtube.com", "www.youtube.com", "m.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"]);
+var PLAYER = "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
+function parseYouTubeUrl(value) {
+  var _a, _b, _c, _d;
+  let url;
+  try {
+    url = new URL(value.startsWith("//") ? `https:${value}` : value);
+  } catch (e) {
+    return null;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:")
+    return null;
+  let id = null;
+  if (url.hostname === "youtu.be") {
+    id = url.pathname.slice(1);
+  } else if (HOSTS.has(url.hostname)) {
+    id = url.pathname === "/watch" ? url.searchParams.get("v") : (_b = (_a = url.pathname.match(/^\/(?:embed|shorts|live)\/([^/]+)\/?$/)) == null ? void 0 : _a[1]) != null ? _b : null;
+  }
+  if (!id || !/^[\w-]{11}$/.test(id))
+    return null;
+  return { id, start: seconds((_d = (_c = url.searchParams.get("t")) != null ? _c : url.searchParams.get("start")) != null ? _d : "") };
+}
+function seconds(value) {
+  const parts = value.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$/);
+  if (!parts)
+    return 0;
+  const [hours, minutes, rest] = parts.slice(1).map((part) => Number(part != null ? part : 0));
+  return hours * 3600 + minutes * 60 + rest;
+}
+function parseYouTubeLine(line) {
+  const text = line.trim();
+  const embed = text.match(/^!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)$/);
+  if (embed)
+    return video(embed[2], embed[1]);
+  const player = text.match(/^<iframe\s([^>]*)>\s*<\/iframe>$/i);
+  if (player)
+    return video(attribute(player[1], "src"), attribute(player[1], "title"));
+  return /^<?https?:\/\/[^\s<>]+>?$/.test(text) ? video(text.replace(/^<|>$/g, ""), "") : null;
+}
+function video(url, title) {
+  const found = parseYouTubeUrl(url);
+  return found && { ...found, title: title.trim() };
+}
+function attribute(tag, name) {
+  var _a, _b;
+  const found = tag.match(new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i"));
+  return ((_b = (_a = found == null ? void 0 : found[1]) != null ? _a : found == null ? void 0 : found[2]) != null ? _b : "").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+}
+function youTubeUrl({ id, start }) {
+  return `https://www.youtube.com/watch?v=${id}${start ? `&t=${start}s` : ""}`;
+}
+function youTubeCard(item, escape) {
+  const src = `https://www.youtube.com/embed/${item.id}?feature=oembed${item.start ? `&start=${item.start}` : ""}`;
+  const title = item.title || "YouTube video";
+  const html = `<iframe width="200" height="113" src="${escape(src)}" frameborder="0" allow="${PLAYER}" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen title="${escape(title)}"></iframe>`;
+  return {
+    type: "embed",
+    version: 1,
+    url: youTubeUrl(item),
+    embedType: "video",
+    html,
+    metadata: {
+      title,
+      type: "video",
+      version: "1.0",
+      provider_name: "YouTube",
+      provider_url: "https://www.youtube.com/",
+      height: 113,
+      width: 200,
+      thumbnail_url: `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`,
+      thumbnail_height: 360,
+      thumbnail_width: 480,
+      html
+    },
+    caption: ""
+  };
+}
+
 // src/converters/html-to-markdown.ts
 function htmlToMarkdown(html) {
   if (!html || html.trim() === "")
@@ -1672,13 +1751,20 @@ ${unescapeHtml(code.trim())}
   md = md.replace(/<img[^>]+src="([^"]*)"[^>]*alt="([^"]*)"[^>]*\/?>/gi, "![$2]($1)");
   md = md.replace(/<img[^>]+alt="([^"]*)"[^>]+src="([^"]*)"[^>]*\/?>/gi, "![$1]($2)");
   md = md.replace(/<img[^>]+src="([^"]*)"[^>]*\/?>/gi, "![]($1)");
+  md = md.replace(/<iframe\s[^>]*>\s*<\/iframe>/gi, (player) => {
+    const video2 = parseYouTubeLine(player);
+    return video2 ? `
+
+![${video2.title.replace(/[[\]]/g, "")}](${youTubeUrl(video2)})
+
+` : player;
+  });
   md = md.replace(/<figure[^>]*>([\s\S]*?)<\/figure>/gi, (_, inner) => {
     const captionMatch = inner.match(/<figcaption[^>]*>([\s\S]*?)<\/figcaption>/i);
     const imgMd = inner.replace(/<figcaption[\s\S]*?<\/figcaption>/gi, "").trim();
     const captionText = captionMatch ? `
 *${stripTags(captionMatch[1]).trim()}*` : "";
-    return `${imgMd}${captionText}
-`;
+    return `${imgMd}${captionText}${parseYouTubeLine(imgMd) ? "\n\n" : "\n"}`;
   });
   md = md.replace(/<strong[^>]*>([\s\S]*?)<\/strong>/gi, "**$1**");
   md = md.replace(/<b[^>]*>([\s\S]*?)<\/b>/gi, "**$1**");
@@ -1862,6 +1948,12 @@ function markdownToLexical(markdown) {
       nodes.push(createQuote(quoteParagraphs.map(joinParagraphLines)));
       continue;
     }
+    const video2 = parseYouTubeLine(line);
+    if (video2) {
+      nodes.push(youTubeCard(video2, escapeHtmlAttribute2));
+      i++;
+      continue;
+    }
     const imageMatch = line.match(/^!\[([^\]]*)\]\(([^)]+)\)\s*$/);
     if (imageMatch) {
       const alt = imageMatch[1] || "";
@@ -1933,6 +2025,8 @@ function isStandaloneBlockStart(line) {
   if (line.startsWith(">"))
     return true;
   if (/^!\[([^\]]*)\]\(([^)]+)\)\s*$/.test(line))
+    return true;
+  if (parseYouTubeLine(line))
     return true;
   return false;
 }
@@ -2396,6 +2490,8 @@ function findImageRefs(markdown) {
   const mdRe = /!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/g;
   let m;
   while ((m = mdRe.exec(markdown)) !== null) {
+    if (parseYouTubeUrl(m[2]))
+      continue;
     refs.push({ match: m[0], target: decodeURIComponent(m[2]), alt: m[1] || "", index: m.index });
   }
   const wikiRe = /!\[\[([^\]|]+)(?:\|([^\]]*))?\]\]/g;

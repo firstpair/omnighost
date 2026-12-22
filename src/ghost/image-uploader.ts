@@ -1,5 +1,6 @@
 import { App, TFile } from 'obsidian';
 import { GhostAPIClient } from './api-client';
+import { parseYouTubeUrl } from '../converters/youtube';
 
 /**
  * Uploads local images referenced in a note to Ghost and rewrites the
@@ -58,6 +59,8 @@ function findImageRefs(markdown: string): ImageRef[] {
 	const mdRe = /!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/g;
 	let m: RegExpExecArray | null;
 	while ((m = mdRe.exec(markdown)) !== null) {
+		// A video written as an embed must not become the post's cover image.
+		if (parseYouTubeUrl(m[2])) continue;
 		refs.push({ match: m[0], target: decodeURIComponent(m[2]), alt: m[1] || '', index: m.index });
 	}
 

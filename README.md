@@ -192,6 +192,20 @@ Deletion is never automatic. If **Prompt on folder delete** is enabled and you d
 - **Cover trick:** set `ghost_cover_from_first_image: true` / `g_cover_from_first_image: true` and leave the feature image empty to make the first body image the post's feature image and remove it from the body. Leave it false to keep every image inline.
 - Images are cached by content hash, so unchanged images are never re-uploaded. Remote `http(s)`/`data:` images are left untouched.
 
+### YouTube videos
+
+Put the video on a line of its own. Omnighost publishes it as a native Ghost embed card, and posts sent by email show its thumbnail. These all work:
+
+```markdown
+https://www.youtube.com/watch?v=Qob4Z0yWqVM
+
+![Vox in VS Code](https://youtu.be/Qob4Z0yWqVM)
+
+<iframe src="https://www.youtube.com/embed/Qob4Z0yWqVM" title="Vox in VS Code"></iframe>
+```
+
+Obsidian plays the second form in the note, and the text in brackets becomes the player's title. A start time such as `?t=90` is kept. An ordinary `[link](https://youtu.be/…)` stays a link.
+
 ### Editorial calendar
 
 Open it from the ribbon icon or `Cmd/Ctrl + P` → "Open Ghost editorial calendar". The sidebar shows published (purple dot) and scheduled (green dot) posts for the month; click a day to filter, a title to open the linked note, or the external-link icon to open the post in Ghost Admin.
