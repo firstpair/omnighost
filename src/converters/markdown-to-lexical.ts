@@ -129,6 +129,22 @@ export function markdownToLexical(markdown: string): string {
 			if (i < lines.length) {
 				i++; // Skip closing ```
 			}
+			// A Lean fence immediately followed by AnTT is a paired proof.
+			// Both remain ordinary code blocks in Markdown readers.
+			if (language === 'lean' && codeLines.length) {
+				let next = i;
+				while (next < lines.length && !lines[next].trim()) next++;
+				if (lines[next]?.trimEnd() === '```antt') {
+					const start = next + 1;
+					let end = start;
+					while (end < lines.length && lines[end].trimEnd() !== '```') end++;
+					if (end > start && end < lines.length) {
+						nodes.push(proofSelector(codeLines.join('\n'), lines.slice(start, end).join('\n'), next));
+						i = end + 1;
+						continue;
+					}
+				}
+			}
 			nodes.push(createCodeBlock(codeLines.join('\n'), language));
 			continue;
 		}
@@ -764,4 +780,31 @@ function parseInlineText(text: string): LexicalNode[] {
 	}
 
 	return nodes;
+}
+
+
+// Native radios keep keyboard support without shipping script in Ghost posts.
+// If a mail reader strips CSS, both labeled listings remain available.
+function proofSelector(lean: string, antt: string, line: number): LexicalNode {
+	const name = 'og-proof-' + line;
+	const css = `
+.og-proof{min-width:0;max-width:100%;background:#092531;color:#fff3d6;border-radius:12px;padding:16px;box-sizing:border-box}
+.og-proof label{display:inline-flex;align-items:center;gap:7px;padding:8px 15px;border-radius:7px;font:600 15px system-ui;cursor:pointer}
+.og-proof input{margin:0;accent-color:#076052;width:16px;height:16px}
+.og-proof label:has(:checked){background:#94e2cf;color:#062633}
+.og-proof label:focus-within{outline:2px solid #ffc466;outline-offset:2px}
+.og-proof pre{background:transparent;color:inherit;border:0;border-top:1px solid #395563;border-radius:0;padding:16px 0 0;margin:14px 0 0;overflow:auto}
+.og-proof pre code{font:14px/1.65 ui-monospace,monospace;color:inherit;white-space:pre-wrap;overflow-wrap:anywhere;background:none;padding:0}
+.og-proof:has(input[value=lean]:checked) .og-antt,.og-proof:has(input[value=antt]:checked) .og-lean{display:none}
+.og-proof small{display:block;color:#ffc466;font:600 12px system-ui;margin-bottom:9px}`;
+	const choice = (lang: string, title: string) =>
+		`<label><input type="radio" name="${name}" value="${lang}"${lang === 'lean' ? ' checked' : ''}>${title}</label>`;
+	const panel = (lang: string, title: string, source: string) =>
+		`<div class="og-${lang}"><small>${title}</small><pre><code class="language-${lang}">${escapeHtml(source)}</code></pre></div>`;
+	return {
+		type: 'html', version: 1,
+		html: `<section class="og-proof" role="group" aria-label="Proof language"><style>${css}</style>` +
+			choice('lean', 'Lean') + choice('antt', 'AnTT') +
+			panel('lean', 'Lean', lean) + panel('antt', 'AnTT', antt) + '</section>'
+	};
 }

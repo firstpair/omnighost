@@ -243,3 +243,19 @@ void test('leaves malformed table-like Markdown as ordinary prose', () => {
 	);
 	assert.equal(block.html, undefined);
 });
+
+import { htmlToMarkdown } from './html-to-markdown';
+
+void test('paired Lean and AnTT listings switch languages and round trip as source', () => {
+	const pair = ['```lean','a < b','```','','```antt','a < b → b > a','```'].join('\n');
+	const cards = blocks(pair + '\n\n' + pair);
+	assert.equal(cards.length, 2);
+	assert.equal(cards[0].type, 'html');
+	const html = cards[0].html!;
+	assert.match(html, /a &lt; b/);
+	assert.equal(htmlToMarkdown(html), pair);
+	assert.notEqual(html.match(/name="([^"]+)"/)?.[1], cards[1].html?.match(/name="([^"]+)"/)?.[1]);
+	assert.equal(blocks(pair.replace('```antt','```rust')).length, 2);
+	assert.equal(blocks(pair.slice(0,-3)).length, 2);
+	assert.ok(!firstBlock(pair.replace('a < b','</code><script>')).html?.includes('<script>'));
+});

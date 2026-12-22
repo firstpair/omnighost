@@ -16,6 +16,16 @@ export function htmlToMarkdown(html: string): string {
 	// ── Normalise line endings ──────────────────────────────────────────────
 	md = md.replace(/\r\n/g, '\n');
 
+	// Keep proof source out of the prose converter (especially the < comparison).
+	const proofs: string[] = [];
+	md = md.replace(/<section class="og-proof"[^>]*>[\s\S]*?<\/section>/gi, card => {
+		const blocks = Array.from(card.matchAll(/<code class="language-(lean|antt)">([\s\S]*?)<\/code>/g));
+		if (blocks.length !== 2) return card;
+		const fences = blocks.map(([, lang, code]) =>
+			'```' + lang + '\n' + unescapeHtml(code) + '\n```').join('\n\n');
+		return '\n\n\uE000proof-' + (proofs.push(fences) - 1) + '\uE000\n\n';
+	});
+
 	// ── Code blocks (must come before inline-code / paragraph handling) ────
 	// <pre><code class="language-js">…</code></pre>
 	md = md.replace(
@@ -125,7 +135,7 @@ export function htmlToMarkdown(html: string): string {
 	// ── Clean up excess blank lines (max 2 consecutive) ─────────────────────
 	md = md.replace(/\n{3,}/g, '\n\n');
 
-	return md.trim();
+	return md.trim().replace(/\uE000proof-(\d+)\uE000/g, (match, index: string) => proofs[Number(index)] ?? match);
 }
 
 /**
